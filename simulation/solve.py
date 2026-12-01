@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Solve the KTV Liar's Dice auction with CFR+ and write the average policy in the
-format `simulation/build-gto-policy.mjs` already consumes.
+Solve the KTV Liar's Dice auction with 1-step-recall CFR+ and 2D joint reach,
+then marginalize and export the average policy in the exact format
+`simulation/build-gto-policy.mjs` consumes.
 
     python simulation/solve.py --config simulation/solve-config.json
     node simulation/build-gto-policy.mjs simulation/solves/cfr-average-policy.json
@@ -12,42 +13,15 @@ Every setting can live in the JSON config (see simulation/solve-config.json) or 
 passed on the command line; the command line wins. Ctrl+C once finishes the current
 iteration and saves what it has; Ctrl+C twice quits without saving.
 
-WHY THIS FILE EXISTS
---------------------
-The policy shipped at `app/gto-policy.json` was solved outside this repo. Its state
-list is wrong in two directions: it is missing `Q2_F1_ZHAI` and `Q2_F2_ZHAI` (two
-openings the solver itself makes), and it contains five `Q*_F1_WILD` states for a
-bid the rules do not allow, since a bid on ones is always zhai. This solver
-enumerates the reachable states from the rules instead of hand-listing them, so
-neither mistake can recur. See GTO_TAB_SPEC.md and HANDOFF.md.
-
-THE RULES SOLVED HERE
----------------------
-Mirrored from `bidIsLegal` in app/page.tsx, which is the live game:
-
-  * five dice each, ten in play;
-  * on a wild bid, ones count as the named face; on a zhai bid they do not;
-  * a bid on ones is always zhai;
-  * faces rank 2 < 3 < 4 < 5 < 6 < 1;
-  * a raise is a higher quantity, or the same quantity on a higher face;
-  * leaving zhai for a wild bid (fei) needs at least double the quantity;
-  * entering zhai from a wild bid is an ordinary raise and costs nothing extra;
-  * openings: at least 3 wild, 2 zhai, or 2 ones;
-  * quantity is capped at the ten dice in play.
-
-WHAT IS STILL ABSTRACTED AWAY  (unchanged from the old solve, by design)
------------------------------------------------------------------------
-1. NO BID HISTORY. An information set is (your hand, the bid you face). Two
-   auctions that arrive at 5 x fives by different routes are treated as one spot.
-   This is baked into the shipped file format -- `states` IS the current bid --
-   so removing it means redesigning the Solver tab, not just re-solving.
-2. NO SEAT. Dropping history also drops whose turn it is, so one policy serves
-   both seats. This is a fix, not a loss: the old file exported seat P0 only.
-3. NO STRAIGHT RE-ROLL by default. See --reroll below.
-4. Each round is scored +1 / -1. Match score and the loss counter are ignored.
-
-Exploitability is NOT measured here. To compare a new solve against the current
-one under the real, unabstracted rules, use the JS harness: `npm run simulate`.
+UPGRADES IN THIS VERSION
+------------------------
+1. 1-STEP BID HISTORY: Solves over `(previous_bid, current_bid)` states so the
+   solver distinguishes an opening bid from a raise or face-pivot, then weights
+   and marginalizes back to `P0_<hand>_<current_bid>` on export so `app/gto-policy.json`
+   and the Solver UI work with zero changes.
+2. 2D JOINT REACH: Tracks the full `(actor_hand, bidder_hand)` joint reach matrix
+   at every state rather than 1D marginals, preserving exact Bayesian range
+   correlation between both players' cups.
 """
 
 from __future__ import annotations
@@ -115,15 +89,7 @@ def all_hands():
 
 
 def apply_reroll(hands, weights, mode: str) -> np.ndarray:
-    """Fold a one-off straight re-roll into the prior over hands.
-
-    none    the shipped solve's assumption: nobody re-rolls.
-    no-one  a 2-6 straight is re-rolled once; a five-face hand holding a 1 is kept.
-            This is the table rule as written in simulation/README.md.
-    all     any five distinct faces is re-rolled once.
-
-    The re-rolled hand is kept whatever it turns out to be, including another straight.
-    """
+    """Fold a one-off straight re-roll into the prior over hands."""
     if mode == "none":
         return weights
     w = weights.copy()
@@ -136,17 +102,17 @@ def apply_reroll(hands, weights, mode: str) -> np.ndarray:
             continue
         moved += w[i]
         w[i] = 0.0
-    w += moved * weights            # the second roll is the raw prior again
+    w += moved * weights
     return w
 
 
 # --------------------------------------------------------------------------- #
-# Bids and the state graph
+# Bids and the 1-Step Recall State Graph
 # --------------------------------------------------------------------------- #
 
 def build_states(max_quantity: int):
-    """Every bid reachable from a legal opening, in an order where a raise always
-    points forward. Returns (bids, children, opening_children)."""
+    """Build both the base bid list and the 1-step recall `(prev_bid, curr_bid)`
+    state graph in topological order."""
     every = []
     for q in range(1, max_quantity + 1):
         for f in range(1, 7):
@@ -156,33 +122,59 @@ def build_states(max_quantity: int):
                 every.append((q, f, False))
                 every.append((q, f, True))
 
-    reachable = {b for b in every if is_legal(None, b, max_quantity)}
-    frontier = list(reachable)
+    reachable_bids = {b for b in every if is_legal(None, b, max_quantity)}
+    frontier = list(reachable_bids)
     while frontier:
         current = frontier.pop()
         for candidate in every:
-            if candidate not in reachable and is_legal(current, candidate, max_quantity):
-                reachable.add(candidate)
+            if candidate not in reachable_bids and is_legal(current, candidate, max_quantity):
+                reachable_bids.add(candidate)
                 frontier.append(candidate)
 
-    # A legal raise strictly increases (quantity, face rank), including fei, so this
-    # sort is a topological order of the bid graph.
-    bids = sorted(reachable, key=lambda b: (b[0], rank(b[1]), b[2]))
-    index = {b: i for i, b in enumerate(bids)}
-    children = [[index[c] for c in bids if is_legal(b, c, max_quantity)] for b in bids]
-    opening = [index[b] for b in bids if is_legal(None, b, max_quantity)]
+    base_bids = sorted(reachable_bids, key=lambda b: (b[0], rank(b[1]), b[2]))
+    base_index = {b: i for i, b in enumerate(base_bids)}
+
+    # Each state is (prev_bid_idx_or_None, curr_bid_idx)
+    raw_states = []
+    for b_idx, b in enumerate(base_bids):
+        if is_legal(None, b, max_quantity):
+            raw_states.append((None, b_idx))
+        for p_idx, p in enumerate(base_bids):
+            if is_legal(p, b, max_quantity):
+                raw_states.append((p_idx, b_idx))
+
+    # Sort topologically by current bid (since any legal raise strictly advances curr_bid)
+    states = sorted(raw_states, key=lambda st: (st[1], -1 if st[0] is None else st[0]))
+    state_index = {st: i for i, st in enumerate(states)}
+
+    children = []
+    for prev_idx, curr_idx in states:
+        curr_bid = base_bids[curr_idx]
+        kids = []
+        for nxt_idx, nxt_bid in enumerate(base_bids):
+            if is_legal(curr_bid, nxt_bid, max_quantity):
+                kids.append(state_index[(curr_idx, nxt_idx)])
+        children.append(kids)
+
+    opening = [
+        state_index[(None, b_idx)]
+        for b_idx, b in enumerate(base_bids)
+        if is_legal(None, b, max_quantity)
+    ]
+
     for i, kids in enumerate(children):
-        assert all(k > i for k in kids), "bid order is not topological"
-    return bids, children, opening
+        assert all(k > i for k in kids), "state order is not topological"
+
+    return base_bids, states, children, opening
 
 
-def support_matrix(hands, bids) -> np.ndarray:
-    """sup[h][b] = how many dice hand h contributes towards bid b."""
-    sup = np.zeros((len(hands), len(bids)), dtype=np.int16)
+def support_matrix(hands, base_bids) -> np.ndarray:
+    """sup[h][b] = how many dice hand h contributes towards base bid b."""
+    sup = np.zeros((len(hands), len(base_bids)), dtype=np.int16)
     for h, hand in enumerate(hands):
         counts = Counter(hand)
         ones = counts["1"]
-        for b, (_, face, zhai) in enumerate(bids):
+        for b, (_, face, zhai) in enumerate(base_bids):
             named = counts[str(face)]
             sup[h, b] = named if (zhai or face == 1) else named + ones
     return sup
@@ -199,7 +191,7 @@ def action_name(bid) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# CFR+
+# CFR+ with 2D Joint Reach
 # --------------------------------------------------------------------------- #
 
 def normalise_rows(rows: np.ndarray) -> np.ndarray:
@@ -221,20 +213,20 @@ def solve(iters: int, max_quantity: int, reroll: str, report_every: int,
     weights = apply_reroll(hands, raw_weights, reroll)
     weights = weights / weights.sum()
     n_hands = len(hands)
+    prior_joint = np.outer(weights, weights)   # [h0, h1]
 
-    bids, children, opening = build_states(max_quantity)
-    n_states = len(bids)
-    sup = support_matrix(hands, bids)
+    base_bids, states, children, opening = build_states(max_quantity)
+    n_states = len(states)
+    sup = support_matrix(hands, base_bids)
 
-    print(f"{n_hands} hands - {n_states} bid states + 1 opening - "
+    print(f"{n_hands} hands - {len(base_bids)} base bids - {n_states} 1-step states + 1 opening - "
           f"{sum(len(c) for c in children) + len(opening)} edges", flush=True)
 
-    # Challenge payoff. call_u[s][i][j] = +1 if the actor, holding i, is right to
-    # challenge bid s against opponent hand j.
-    call_u = []
-    for s, (q, _, _) in enumerate(bids):
-        total = sup[:, s][:, None] + sup[:, s][None, :]
-        call_u.append(np.where(total < q, 1.0, -1.0))
+    # Challenge payoff per base bid: call_u_base[b][i][j] = +1 if actor (i) beats bidder (j)
+    call_u_base = []
+    for b, (q, _, _) in enumerate(base_bids):
+        total = sup[:, b][:, None] + sup[:, b][None, :]
+        call_u_base.append(np.where(total < q, 1.0, -1.0))
 
     # Actions: index 0 is CALL at a bid state; the opening state cannot call.
     regret = [np.zeros((n_hands, 1 + len(children[s]))) for s in range(n_states)]
@@ -242,7 +234,7 @@ def solve(iters: int, max_quantity: int, reroll: str, report_every: int,
     open_regret = np.zeros((n_hands, len(opening)))
     open_average = np.zeros((n_hands, len(opening)))
 
-    # value[s][i][j]: what the player to act at s, holding i, expects against j.
+    # value[s][i][j]: expected payoff for actor (holding i) against bidder (holding j)
     value = [np.zeros((n_hands, n_hands)) for _ in range(n_states)]
     value_t = [np.zeros((n_hands, n_hands)) for _ in range(n_states)]
 
@@ -250,41 +242,52 @@ def solve(iters: int, max_quantity: int, reroll: str, report_every: int,
     previous = None
     completed = 0
     checkpoints = set(checkpoints)
+
     for t in range(1, iters + 1):
         sigma = [regret_match(r) for r in regret]
         open_sigma = regret_match(open_regret)
 
-        # ---- forward: counterfactual reach of each role at each state ---------
-        reach_actor = np.zeros((n_states, n_hands))
-        reach_bidder = np.zeros((n_states, n_hands))
+        # ---- forward: exact 2D joint reach [actor_hand, bidder_hand] ----------
+        joint = [np.zeros((n_hands, n_hands)) for _ in range(n_states)]
         for k, s in enumerate(opening):
-            reach_actor[s] += 1.0                      # the responder has not acted
-            reach_bidder[s] += open_sigma[:, k]
+            # Opener (h0) opens; responder (h1) becomes actor at state s
+            # joint[s][h1, h0] = w[h1] * w[h0] * open_sigma[h0, k]
+            joint[s] += (prior_joint * open_sigma[:, k][:, None]).T
+
         for s in range(n_states):
-            if reach_actor[s].max() == 0.0 and reach_bidder[s].max() == 0.0:
+            js = joint[s]
+            if js.max() == 0.0:
                 continue
             for k, child in enumerate(children[s]):
-                reach_actor[child] += reach_bidder[s]
-                reach_bidder[child] += reach_actor[s] * sigma[s][:, k + 1]
+                # Actor at s (h_act) bids action k+1, becoming bidder at child;
+                # Bidder at s (h_bid) becomes actor at child.
+                # joint[child][h_bid, h_act] += js[h_act, h_bid] * sigma[s][h_act, k+1]
+                joint[child] += (js * sigma[s][:, k + 1][:, None]).T
 
-        # ---- backward: values, then regrets at the same state -----------------
+        # ---- backward: values, then CFR+ regrets at the same state ------------
         for s in range(n_states - 1, -1, -1):
-            acc = sigma[s][:, 0:1] * call_u[s]
+            b_idx = states[s][1]
+            cu = call_u_base[b_idx]
+            acc = sigma[s][:, 0:1] * cu
             for k, child in enumerate(children[s]):
-                # after bidding, the roles swap: their value is minus ours
                 acc -= sigma[s][:, k + 1:k + 2] * value_t[child]
             value[s] = acc
             value_t[s] = np.ascontiguousarray(acc.T)
 
-            omega = reach_bidder[s] * weights           # the opponent's reach here
-            if omega.max() > 0.0:
-                baseline = acc @ omega
+            js = joint[s]
+            if js.max() > 0.0:
+                # Row-wise expected value against the conditional opponent distribution
+                # baseline[i] = sum_j js[i, j] * acc[i, j]
+                baseline = np.einsum("ij,ij->i", js, acc)
                 inst = np.empty_like(regret[s])
-                inst[:, 0] = call_u[s] @ omega - baseline
+                inst[:, 0] = np.einsum("ij,ij->i", js, cu) - baseline
                 for k, child in enumerate(children[s]):
-                    inst[:, k + 1] = -(value_t[child] @ omega) - baseline
+                    inst[:, k + 1] = -np.einsum("ij,ij->i", js, value_t[child]) - baseline
                 regret[s] = np.maximum(regret[s] + inst, 0.0)      # CFR+
-                average[s] += t * (reach_actor[s] * weights)[:, None] * sigma[s]
+
+                # Weight average strategy by actor reach probability at state s
+                actor_reach = js.sum(axis=1)
+                average[s] += t * actor_reach[:, None] * sigma[s]
 
         # ---- the opening decision --------------------------------------------
         open_vals = np.empty((n_hands, len(opening)))
@@ -295,8 +298,6 @@ def solve(iters: int, max_quantity: int, reroll: str, report_every: int,
         open_average += t * weights[:, None] * open_sigma
 
         if report_every and (t % report_every == 0 or t == iters):
-            # How much the answer is still moving. This is the number to watch: when
-            # mean drift stops falling, more iterations are not buying accuracy.
             snapshot = np.concatenate(
                 [normalise_rows(a).ravel() for a in [open_average] + average])
             drift = float(np.abs(snapshot - previous).mean()) if previous is not None else float("nan")
@@ -307,26 +308,25 @@ def solve(iters: int, max_quantity: int, reroll: str, report_every: int,
 
         completed = t
         if on_checkpoint and t in checkpoints and t != iters:
-            on_checkpoint(t, hands, bids, children, opening, average, open_average)
+            on_checkpoint(t, hands, base_bids, states, children, opening, average, open_average)
         if should_stop():
             print(f"  stopped early after iteration {t}", flush=True)
             break
 
-    return hands, weights, bids, children, opening, average, open_average, completed
+    return hands, weights, base_bids, states, children, opening, average, open_average, completed
 
 
 # --------------------------------------------------------------------------- #
-# Export
+# Export (marginalizes 1-step recall states back to current bid for the UI)
 # --------------------------------------------------------------------------- #
 
-def export(path, hands, bids, children, opening, average, open_average):
-    """Write the intermediate format build-gto-policy.mjs reads:
-    keys are P0_<hand>_<state>, values are {action: probability}."""
+def export(path, hands, base_bids, states, children, opening, average, open_average):
+    """Marginalize `(prev_bid, curr_bid)` average strategies back to `P0_<hand>_<curr_bid>`
+    weighted by reach mass (`average[s]` already stores reach-weighted action sums),
+    so `build-gto-policy.mjs` and the Solver tab work unchanged."""
     out = {}
-
-    # build-gto-policy.mjs drops anything under 0.5%, so tails below 0.01% only bloat
-    # the intermediate file. Prune them here and renormalise what is left.
     floor = 1e-4
+    n_hands = len(hands)
 
     def row(key, weights_row, names):
         total = weights_row.sum()
@@ -341,15 +341,32 @@ def export(path, hands, bids, children, opening, average, open_average):
         share = share / share.sum()
         out[key] = {name: round(float(p), 6) for name, p, k in zip(names, share, kept) if k}
 
-    open_names = [action_name(bids[c]) for c in opening]
+    open_names = [action_name(base_bids[states[c][1]]) for c in opening]
     for h, hand in enumerate(hands):
         row(f"P0_{hand}_Q0_F0_WILD", open_average[h], open_names)
 
-    for s, bid in enumerate(bids):
-        names = ["CALL"] + [action_name(bids[c]) for c in children[s]]
-        state = state_name(bid)
+    # Accumulate reach-weighted action counts across all 1-step states sharing base bid b
+    for b_idx, bid in enumerate(base_bids):
+        names = ["CALL"] + [
+            action_name(nxt_bid)
+            for nxt_bid in base_bids
+            if is_legal(bid, nxt_bid, TOTAL_DICE)
+        ]
+        name_to_col = {name: i for i, name in enumerate(names)}
+        merged = np.zeros((n_hands, len(names)), dtype=np.float64)
+
+        for s, (_, curr_b) in enumerate(states):
+            if curr_b != b_idx:
+                continue
+            merged[:, 0] += average[s][:, 0]
+            for k, child in enumerate(children[s]):
+                child_bid = base_bids[states[child][1]]
+                col = name_to_col[action_name(child_bid)]
+                merged[:, col] += average[s][:, k + 1]
+
+        st_name = state_name(bid)
         for h, hand in enumerate(hands):
-            row(f"P0_{hand}_{state}", average[s][h], names)
+            row(f"P0_{hand}_{st_name}", merged[h], names)
 
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
@@ -357,9 +374,9 @@ def export(path, hands, bids, children, opening, average, open_average):
     return out
 
 
-def self_check(out, hands, bids, max_quantity):
+def self_check(out, hands, base_bids, max_quantity):
     """Fail loudly rather than shipping a policy with holes or illegal moves."""
-    expected_states = {"Q0_F0_WILD"} | {state_name(b) for b in bids}
+    expected_states = {"Q0_F0_WILD"} | {state_name(b) for b in base_bids}
     seen_states = {k.split("_", 2)[2] for k in out}
     assert seen_states == expected_states, "state list does not match the rules"
     assert len(out) == len(hands) * len(expected_states), "missing hand/state rows"
@@ -440,20 +457,20 @@ def main():
     if hasattr(signal, "SIGBREAK"):                  # Ctrl+Break on Windows
         signal.signal(signal.SIGBREAK, request_stop)
 
-    def save_checkpoint(t, hands, bids, children, opening, average, open_average):
+    def save_checkpoint(t, hands, base_bids, states, children, opening, average, open_average):
         base = os.path.splitext(os.path.basename(settings["out"]))[0]
         path = os.path.join(settings["checkpoint_dir"], f"{base}-iter{t}.json")
-        export(path, hands, bids, children, opening, average, open_average)
+        export(path, hands, base_bids, states, children, opening, average, open_average)
         print(f"  checkpoint saved: {path}", flush=True)
 
     result = solve(settings["iters"], settings["max_quantity"], settings["reroll"],
                    settings["report_every"], settings["checkpoints"], save_checkpoint,
                    lambda: stop["requested"])
-    hands, _weights, bids, children, opening, average, open_average, completed = result
+    hands, _weights, base_bids, states, children, opening, average, open_average, completed = result
     if completed == 0:
         sys.exit("stopped before the first iteration finished; nothing written")
-    out = export(settings["out"], hands, bids, children, opening, average, open_average)
-    self_check(out, hands, bids, settings["max_quantity"])
+    out = export(settings["out"], hands, base_bids, states, children, opening, average, open_average)
+    self_check(out, hands, base_bids, settings["max_quantity"])
     size = os.path.getsize(settings["out"]) / 1024 / 1024
     print(f"wrote {settings['out']}  ({size:.2f} MB, {completed} iterations)")
     print(f"next:  node simulation/build-gto-policy.mjs {settings['out']}")
