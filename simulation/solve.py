@@ -37,7 +37,7 @@ from collections import Counter
 
 try:
     import numpy as np
-except ImportError:  # pragma: no cover
+except ImportError:
     sys.exit("numpy is required:  pip install numpy")
 
 FACE_ORDER = [2, 3, 4, 5, 6, 1]          # lowest to highest
@@ -95,8 +95,7 @@ def apply_reroll(hands, weights, mode: str) -> np.ndarray:
     w = weights.copy()
     moved = 0.0
     for i, hand in enumerate(hands):
-        distinct = len(set(hand)) == 5
-        if not distinct:
+        if len(set(hand)) != 5:
             continue
         if mode == "no-one" and "1" in hand:
             continue
@@ -228,7 +227,6 @@ def solve(iters: int, max_quantity: int, reroll: str, report_every: int,
         total = sup[:, b][:, None] + sup[:, b][None, :]
         call_u_base.append(np.where(total < q, 1.0, -1.0))
 
-    # Actions: index 0 is CALL at a bid state; the opening state cannot call.
     regret = [np.zeros((n_hands, 1 + len(children[s]))) for s in range(n_states)]
     average = [np.zeros((n_hands, 1 + len(children[s]))) for s in range(n_states)]
     open_regret = np.zeros((n_hands, len(opening)))
@@ -289,10 +287,8 @@ def solve(iters: int, max_quantity: int, reroll: str, report_every: int,
                 actor_reach = js.sum(axis=1)
                 average[s] += t * actor_reach[:, None] * sigma[s]
 
-        # ---- the opening decision --------------------------------------------
-        open_vals = np.empty((n_hands, len(opening)))
-        for k, child in enumerate(opening):
-            open_vals[:, k] = -(value_t[child] @ weights)
+        # ---- opening decision -----------------------------------------------
+        open_vals = -np.einsum("kij,j->ik", value_t[opening], weights)
         open_base = (open_vals * open_sigma).sum(axis=1)
         open_regret = np.maximum(open_regret + open_vals - open_base[:, None], 0.0)
         open_average += t * weights[:, None] * open_sigma
@@ -388,19 +384,17 @@ def self_check(out, hands, base_bids, max_quantity):
 
 
 DEFAULTS = {
-    "iters": 3000,
+    "iters": 1000,
     "max_quantity": TOTAL_DICE,
     "reroll": "none",
     "out": "simulation/solves/cfr-average-policy.json",
-    "report_every": 250,
+    "report_every": 25,
     "checkpoints": [],
     "checkpoint_dir": "simulation/solves/checkpoints",
 }
 
 
 def load_config(path):
-    """Read a JSON settings file. Keys starting with an underscore are notes and are
-    ignored; anything else must be a known setting, so a typo fails loudly."""
     with open(path, encoding="utf-8-sig") as handle:
         raw = json.load(handle)
     config = {k: v for k, v in raw.items() if not k.startswith("_")}
@@ -414,18 +408,14 @@ def load_config(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--config", help="JSON settings file, e.g. simulation/solve-config.json")
-    parser.add_argument("--iters", type=int,
-                        help="CFR+ iterations (default 3000)")
-    parser.add_argument("--max-quantity", type=int,
-                        help=f"highest quantity in the action set (default {TOTAL_DICE})")
-    parser.add_argument("--reroll", choices=["none", "no-one", "all"],
-                        help="fold a straight re-roll into the hand prior (default none)")
-    parser.add_argument("--out", help="where the final policy is written")
-    parser.add_argument("--report-every", type=int, help="print progress every N iterations")
-    parser.add_argument("--checkpoints", type=lambda v: [int(x) for x in v.split(",") if x],
-                        help="comma-separated iterations to also save, e.g. 1000,5000,20000")
-    parser.add_argument("--checkpoint-dir", help="where checkpoint policies are written")
+    parser.add_argument("--config", help="JSON settings file")
+    parser.add_argument("--iters", type=int, help="CFR+ iterations")
+    parser.add_argument("--max-quantity", type=int, help="highest quantity")
+    parser.add_argument("--reroll", choices=["none", "no-one", "all"])
+    parser.add_argument("--out", help="output JSON path")
+    parser.add_argument("--report-every", type=int, help="progress interval")
+    parser.add_argument("--checkpoints", type=lambda v: [int(x) for x in v.split(",") if x])
+    parser.add_argument("--checkpoint-dir")
     cli = parser.parse_args()
 
     settings = dict(DEFAULTS)
@@ -439,11 +429,6 @@ def main():
         sys.exit(f"reroll must be none, no-one or all, not {settings['reroll']!r}")
     print("settings: " + ", ".join(f"{k}={settings[k]}" for k in DEFAULTS), flush=True)
 
-    if settings["reroll"] != "none":
-        print("NOTE: --reroll changes the hand prior, but build-gto-policy.mjs still\n"
-              "      computes the shipped `w` weights from the raw multinomial. Update\n"
-              "      weightOf() there to match before shipping such a solve.\n")
-
     stop = {"requested": False}
 
     def request_stop(_signum, _frame):
@@ -454,7 +439,7 @@ def main():
               "Press Ctrl+C again to quit without saving.", flush=True)
 
     signal.signal(signal.SIGINT, request_stop)
-    if hasattr(signal, "SIGBREAK"):                  # Ctrl+Break on Windows
+    if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, request_stop)
 
     def save_checkpoint(t, hands, base_bids, states, children, opening, average, open_average):
