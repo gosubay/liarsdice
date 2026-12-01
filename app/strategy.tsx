@@ -18,7 +18,7 @@ const GAP_ZHAI = [
 
 const copy = {
   en: {
-    kicker: 'Twenty points from 16,380 solved decisions',
+    kicker: 'Twenty points from 23,940 solved decisions',
     title: 'The gap rule',
     lede: 'A solver played this game against itself until it stopped improving. Almost everything it learned collapses into one subtraction you can do at the table. The rest are corrections to instincts that feel right and lose.',
     heroLead: 'Count your matching dice. Subtract them from the bid.',
@@ -29,7 +29,7 @@ const copy = {
     challengeRate: 'How often the solver challenges',
     wildVerdict: 'Ride it to gap 2. Coin flip at gap 3. Challenge from gap 4.',
     zhaiVerdict: 'Everything shifts down one. Your tolerance in zhai is exactly one die tighter.',
-    footnote: 'Measured across all 252 hands against 65 possible bids, weighted by how often each hand turns up. The solve is simplified: bid history is folded into the current bid, quantity is capped at seven, and it contains no zhai entry from a normal bid and no fei. Strong guidance for a KTV table, not a proof.',
+    footnote: 'Measured across all 252 hands against 95 possible bids (23,940 decisions), weighted by how often each hand turns up. Solved with 1-step bid recall, exact 2D joint reach, quantity capped at ten, and full zhai and fei transitions. Strong guidance for a KTV table, not a proof.',
     sections: [
       {
         heading: 'The rule itself', range: '01 — 03',
@@ -74,7 +74,7 @@ const copy = {
         heading: 'Hiding a big hand', range: '16 — 17',
         note: 'The most counter-intuitive part of the solve, and the one that wins rounds against people who know the basics.',
         rules: [
-          { title: 'Never raise your own monster face.', body: 'Holding 66666 against 3 × sixes, the solver bids 4 × sixes only 6% of the time. It goes 3 × ones zhai (34%) or 4 × fives (30%) instead. Raising sixes announces you have sixes, and the auction dies where you cannot profit from it.' },
+          { title: 'Value-raise your monster face, trap just enough.', body: 'Holding 66666 against 3 × sixes, the solver raises 4 × sixes 92% of the time for pure value, while mixing ~8% low-face traps (4 × twos or 4 × threes) so opponents cannot cap your range whenever you switch faces.' },
           { title: 'When your hand is ones, convert to ones.', body: 'Holding 11666 against 3 × sixes, the solver bids 3 × ones zhai 91% of the time. Ones sit at the top of the order, so nobody passes you without a large jump — and your own wilds stop being wasted.' },
         ],
       },
@@ -90,7 +90,7 @@ const copy = {
     ] as Section[],
   },
   zh: {
-    kicker: '从 16,380 个求解决策中归纳的二十条',
+    kicker: '从 23,940 个求解决策中归纳的二十条',
     title: '差额法则',
     lede: '求解器与自己对局至无法再进步。它学到的几乎一切，都可以浓缩成你在酒桌上就能做的一次减法。其余各条，是对那些「感觉对、其实会输」的直觉的修正。',
     heroLead: '数一数你手上符合的骰，用叫骰数量减去它。',
@@ -101,7 +101,7 @@ const copy = {
     challengeRate: '求解器开骰的频率',
     wildVerdict: '差额 2 以内继续叫。差额 3 是五五开。差额 4 起开骰。',
     zhaiVerdict: '整体往下移一格。斋的容忍度正好紧一粒骰。',
-    footnote: '统计涵盖全部 252 种牌型对 65 种叫骰，并按各牌型出现机率加权。此求解经过简化：叫骰历史被压缩成当前叫骰，数量上限为七，且不含由普通叫骰转斋与飞。可作酒桌上的强力参考，但非定论。',
+    footnote: '统计涵盖全部 252 种牌型对 95 种叫骰（共 23,940 个决策），并按各牌型出现机率加权。采用单步叫骰记忆与精确二维联合概率求解，数量上限为十，包含完整转斋与飞规则。可作酒桌上的强力参考，但非定论。',
     sections: [
       {
         heading: '法则本身', range: '01 — 03',
@@ -146,7 +146,7 @@ const copy = {
         heading: '藏起大牌', range: '16 — 17',
         note: '整套求解中最反直觉的一段，也是对付懂基本功的人最有效的一招。',
         rules: [
-          { title: '绝不要加叫自己的王牌点数。', body: '手握 66666 面对「三个六」，求解器只有 6% 会叫「四个六」。它改叫「三个一点斋」（34%）或「四个五」（30%）。加叫六点等于宣告你有六点，叫骰会在你赚不到的地方结束。' },
+          { title: '王牌点数以价值加叫为主，保留少量陷阱。', body: '手握 66666 面对「三个六」，求解器有 92% 直接价值加叫「四个六」，其余约 8% 混入「四个二」或「四个三」作低点埋伏，防止对手在你换点时直接排除你握有大牌。' },
           { title: '当你的牌就是一点，就换成一点。', body: '手握 11666 面对「三个六」，求解器 91% 叫「三个一点斋」。一点位居点数顶端，对手不大幅跳数量就过不去 — 同时你的万能也不再被浪费。' },
         ],
       },
